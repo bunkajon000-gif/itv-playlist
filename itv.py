@@ -1,166 +1,169 @@
-import json
 import os
 import re
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any
 
 import requests
 
-SHOW_URL = "https://gw.itv.uz/api/v1/iptv/channels/show"
+BASE = "https://gw.itv.uz/api/v1/iptv/channels"
+CATALOG_URL = f"{BASE}/get-list"
+SHOW_URL = f"{BASE}/show"
 OUTPUT = Path("playlist.m3u")
 TIMEOUT = 25
+MAX_WORKERS = 5
 
 
-def required(name: str) -> str:
-    value = os.getenv(name, "").strip()
-    if not value:
-        raise RuntimeError(f"GitHub Secret yetishmaydi: {name}")
-    return value
+def build_headers():
+    token = os.getenv("ITV_BEARER", "").strip()
+    if not token:
+        raise RuntimeError("ITV_BEARER GitHub Secret kiritilmagan.")
 
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
 
-def api_headers() -> dict[str, str]:
-    return {
-        "Authorization": "Bearer " + required("ITV_BEARER").removeprefix("Bearer ").strip(),
-        "X-Itv-Dev-Uid": required("ITV_DEV_UID"),
-        "X-Itv-Secure-Token": required("ITV_SECURE_TOKEN"),
-        "X-Itv-Id": required("ITV_ID"),
-        "Accept": "application/json",
-        "User-Agent": "Mozilla/5.0 ITV-Playlist-GitHubActions/1.0",
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json, text/plain, */*",
+        "Origin": "https://itv.uz",
+        "Referer": "https://itv.uz/",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/128 Safari/537.36",
+        "Cache-Control": "no-cache",
     }
 
+    # These headers are optional in case this ITV account/session uses them.
+    for env_name, header_name in (
+        ("ITV_DEV_UID", "X-Itv-Dev-Uid"),
+        ("ITV_SECURE_TOKEN", "X-Itv-Secure-Token"),
+        ("ITV_ID", "X-Itv-Id"),
+    ):
+        value = os.getenv(env_name, "").strip()
+        if value:
+            headers[header_name] = value
 
-def get_json(url: str, headers: dict[str, str], params: dict | None = None) -> Any:
+    return headers
+
+
+def get_json(url, headers, params=None):
     response = requests.get(url, headers=headers, params=params, timeout=TIMEOUT)
     response.raise_for_status()
     try:
-        return response.json()
+        payload = response.json()
     except ValueError as exc:
-        raise RuntimeError(f"API JSON qaytarmadi: {url}") from exc
+        raise RuntimeError(f"API JSON qaytarmadi: {response.url}") from exc
+
+    if isinstance(payload, dict) and payload.get("message") == "Unauthorized action":
+        raise RuntimeError("ITV API Unauthorized action: Bearer token yoki hisob ruxsati yaroqsiz.")
+    return payload
 
 
-def unwrap_list(payload: Any) -> list[dict]:
-    """Catalog JSON ichidan kanal obyektlari ro'yxatini topadi."""
-    if isinstance(payload, list):
-        return [x for x in payload if isinstance(x, dict)]
-    if not isinstance(payload, dict):
-        return []
+def get_catalog(headers):
+    payload = get_json(
+        CATALOG_URL,
+        headers,
+        params={"categoryId": 1, "itemsPerPage": 0, "moduleId": 1},
+    )
 
-    for key in ("channels", "items", "results", "list"):
-        value = payload.get(key)
-        if isinstance(value, list):
-            return [x for x in value if isinstance(x, dict)]
+    if not isinstance(payload, dict) or payload.get("code") != 200:
+        raise RuntimeError(f"ITV katalog API xatosi: {payload}")
 
-    data = payload.get("data")
-    if isinstance(data, list):
-        return [x for x in data if isinstance(x, dict)]
-    if isinstance(data, dict):
-        for key in ("channels", "items", "results", "list"):
-            value = data.get(key)
-            if isinstance(value, list):
-                return [x for x in value if isinstance(x, dict)]
-    return []
+    channels = payload.get("data")
+    if not isinstance(channels, list) or not channels:
+        raise RuntimeError("get-list javobida data kanal ro'yxati topilmadi.")
+
+    total = (payload.get("meta") or {}).get("totalItems")
+    print(f"Katalog: {len(channels)} ta kanal; API totalItems={total}")
+    return [item for item in channels if isinstance(item, dict) and item.get("channelId")]
 
 
-def channel_id(channel: dict) -> str:
-    value = channel.get("id") or channel.get("channelId") or channel.get("channel_id")
-    return str(value).strip() if value is not None else ""
+def clean(value):
+    return re.sub(r'[\r\n"]+', " ", str(value or "")).strip()
 
 
-def channel_name(channel: dict) -> str:
-    return str(channel.get("name") or channel.get("title") or channel.get("channelName") or channel_id(channel))
+def get_one_stream(channel, headers):
+    channel_id = channel.get("channelId")
+    title = channel.get("channelTitle") or f"ITV {channel_id}"
+    try:
+        payload = get_json(
+            SHOW_URL,
+            headers,
+            params={"channelId": channel_id, "videoFormat": "dash"},
+        )
+        if not isinstance(payload, dict) or payload.get("code") != 200:
+            return None, f"[SKIP] {title}: API code={payload.get('code') if isinstance(payload, dict) else 'invalid'}"
+
+        data = payload.get("data") or {}
+        files = data.get("files") or {}
+        stream = files.get("streamUrl")
+        if not isinstance(stream, str) or not stream.startswith(("https://", "http://")):
+            status = payload.get("subscription_status") or data.get("subscription_status") or "stream yo'q/ruxsat yo'q"
+            return None, f"[SKIP] {title}: {status}"
+
+        poster = files.get("posterUrl") or (channel.get("files") or {}).get("posterUrl") or ""
+        quality = (data.get("params") or {}).get("qualityLabel") or (channel.get("params") or {}).get("qualityLabel") or ""
+        group = "ITV"
+        attrs = (
+            f'tvg-id="{clean(channel_id)}" '
+            f'tvg-name="{clean(title)}" '
+            f'tvg-logo="{clean(poster)}" '
+            f'group-title="{group}"'
+        )
+        if quality:
+            attrs += f' quality="{clean(quality)}"'
+
+        return (f"#EXTINF:-1 {attrs},{clean(title)}\n{stream}", f"[OK] {title}")
+    except requests.RequestException as exc:
+        return None, f"[ERROR] {title}: HTTP {exc}"
+    except Exception as exc:
+        return None, f"[ERROR] {title}: {exc}"
 
 
-def find_stream(payload: Any) -> str:
-    """Faqat API javobida aniq streamUrl topilsa qaytaradi."""
-    if isinstance(payload, dict):
-        files = payload.get("files")
-        if isinstance(files, dict):
-            for key in ("streamUrl", "hlsUrl", "m3u8"):
-                value = files.get(key)
-                if isinstance(value, str) and value.startswith(("https://", "http://")):
-                    return value
+def main():
+    headers = build_headers()
+    channels = get_catalog(headers)
 
-        data = payload.get("data")
-        if isinstance(data, dict):
-            found = find_stream(data)
-            if found:
-                return found
+    # Keep each channel only once by channelId.
+    unique = {}
+    for channel in channels:
+        unique[str(channel["channelId"])] = channel
+    channels = list(unique.values())
 
-        for key in ("streamUrl", "hlsUrl", "m3u8"):
-            value = payload.get(key)
-            if isinstance(value, str) and value.startswith(("https://", "http://")):
-                return value
+    entries_by_id = {}
+    messages = []
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        future_to_channel = {
+            pool.submit(get_one_stream, channel, headers): channel
+            for channel in channels
+        }
+        for future in as_completed(future_to_channel):
+            channel = future_to_channel[future]
+            entry, message = future.result()
+            messages.append(message)
+            if entry:
+                entries_by_id[str(channel["channelId"])] = entry
 
-    return ""
+    for message in messages:
+        print(message)
 
+    # Preserve the catalog's original channel order in the M3U.
+    entries = [
+        entries_by_id[str(channel["channelId"])]
+        for channel in channels
+        if str(channel["channelId"]) in entries_by_id
+    ]
 
-def safe_attr(value: str) -> str:
-    return re.sub(r'[\r\n"]+', " ", str(value)).strip()
-
-
-def main() -> None:
-    headers = api_headers()
-    catalog_url = required("ITV_CHANNELS_URL")
-    catalog = get_json(catalog_url, headers)
-    channels = unwrap_list(catalog)
-
-    if not channels:
+    if not entries:
         raise RuntimeError(
-            "ITV_CHANNELS_URL javobidan kanal ro'yxati topilmadi. "
-            "Katalog API JSON tuzilmasini tekshiring."
+            f"{len(channels)} ta kanal tekshirildi, lekin birorta ham ruxsatli DASH oqimi olinmadi. "
+            "Eski playlist o'chirilmadi. ITV tokeni va obunani tekshiring."
         )
 
-    # Takroriy ID'larni olib tashlash.
-    unique: dict[str, dict] = {}
-    for item in channels:
-        cid = channel_id(item)
-        if cid:
-            unique[cid] = item
-
-    lines = ["#EXTM3U"]
-    success = 0
-    denied = 0
-
-    for cid, item in unique.items():
-        name = channel_name(item)
-        try:
-            payload = get_json(
-                SHOW_URL,
-                headers,
-                params={"channelId": cid, "videoFormat": "hls"},
-            )
-            stream = find_stream(payload)
-            if not stream:
-                denied += 1
-                print(f"[SKIP] {name} ({cid}): streamUrl topilmadi yoki API ruxsat bermadi")
-                continue
-
-            logo = item.get("logo") or item.get("image") or item.get("icon") or ""
-            group = item.get("category") or item.get("group") or "ITV"
-            attrs = (
-                f'tvg-id="{safe_attr(cid)}" '
-                f'tvg-name="{safe_attr(name)}" '
-                f'tvg-logo="{safe_attr(logo)}" '
-                f'group-title="{safe_attr(str(group))}"'
-            )
-            lines.append(f"#EXTINF:-1 {attrs},{safe_attr(name)}")
-            lines.append(stream)
-            success += 1
-            print(f"[OK] {name}")
-        except requests.RequestException as exc:
-            denied += 1
-            print(f"[ERROR] {name} ({cid}): {exc}")
-
-    # Bo'sh yoki barcha kanallar xato bo'lganida eski playlistni yo'qotmaslik.
-    if success == 0:
-        raise RuntimeError(
-            f"Hech qanday ishlaydigan stream topilmadi (tekshirilgan: {len(unique)}). "
-            "Eski playlist saqlab qolindi."
-        )
-
-    OUTPUT.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"\nTayyor: {success} ta kanal, o'tkazib yuborildi: {denied} ta.")
+    # Stable ordering by the catalog's original order.
+    order = {str(ch["channelId"]): i for i, ch in enumerate(channels)}
+    # Entries contain channel title but not id in an easy field, so retain the collected successful entries as-is.
+    OUTPUT.write_text("#EXTM3U\n" + "\n".join(entries) + "\n", encoding="utf-8")
+    print(f"\nTayyor: {len(entries)} ta ishlaydigan kanal / {len(channels)} ta katalog kanali.")
+    print(f"Playlist yozildi: {OUTPUT}")
 
 
 if __name__ == "__main__":
